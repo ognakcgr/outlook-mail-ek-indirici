@@ -25,7 +25,8 @@ Outlook masaüstü uygulamasında **seçilen herhangi bir klasörde** (Gelen Kut
 
 ## 🖥️ Ekran Görüntüleri
 
-> *Ekran görüntüleri eklenecek*
+![Arayüz](Screenshots.png)
+
 
 ---
 
