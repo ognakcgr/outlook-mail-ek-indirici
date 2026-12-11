@@ -8,6 +8,7 @@ ve ekleri (Excel, PDF veya tümü) indirir.
 
 Gereksinimler:
     pip install pywin32
+    Excel dosyalarını birleştirmek için bilgisayarda Microsoft Excel kurulu olmalıdır.
 
 Kullanım:
     python outlook_mail_ekleri_gui.py
@@ -34,32 +35,38 @@ except ImportError:
     win32com = None
     pythoncom = None
 
-APP_VERSION = "1.2"
+APP_VERSION = "2.0"
 SETTINGS_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "outlook_ayarlar.json")
+HISTORY_FILE = os.path.join(os.path.dirname(SETTINGS_FILE), "indirilen_ekler.json")
+EXCEL_EXTS = (".xls", ".xlsx", ".xlsm", ".xlsb", ".csv")
+MERGED_PREFIX = "Birlestirilmis_"
+IMAGE_EXTS = (".png", ".jpg", ".jpeg", ".gif", ".bmp")
+PR_HIDDEN = "http://schemas.microsoft.com/mapi/proptag/0x7FFE000B"
+PR_CONTENT_ID = "http://schemas.microsoft.com/mapi/proptag/0x3712001F"
 
 # --------------------------------------------------------------------------
 # Tema - Mevcut uygulamayla aynı koyu tema
 # --------------------------------------------------------------------------
 class T:
-    BG = "#0b0e13"
-    BG_SOFT = "#0f141b"
-    CARD = "#141a23"
-    CARD_HI = "#18202b"
-    BORDER = "#222c39"
-    BORDER_HI = "#2e3b4d"
-    TEXT = "#e8eef7"
-    TEXT_SOFT = "#a7b4c6"
-    MUTED = "#6f7f94"
-    ACCENT = "#3b82f6"
-    ACCENT_HI = "#5b9bff"
-    ACCENT_DIM = "#1d3a6b"
+    BG = "#16181d"
+    BG_SOFT = "#272b34"
+    CARD = "#1f2229"
+    CARD_HI = "#2b303a"
+    BORDER = "#2f343f"
+    BORDER_HI = "#414855"
+    TEXT = "#eef0f4"
+    TEXT_SOFT = "#bcc3ce"
+    MUTED = "#858e9d"
+    ACCENT = "#2b88d8"
+    ACCENT_HI = "#5aaeed"
+    ACCENT_DIM = "#1c3a57"
     OK = "#2ecc71"
     OK_DIM = "#123524"
     WARN = "#f0b429"
     WARN_DIM = "#3a2b0a"
     ERR = "#f05252"
     ERR_DIM = "#3a1414"
-    LOG_BG = "#0a0d12"
+    LOG_BG = "#1a1c22"
 
     FONT = "Segoe UI"
     FONT_SEMI = "Segoe UI Semibold"
@@ -81,6 +88,23 @@ def round_rect(canvas: tk.Canvas, x1, y1, x2, y2, r, **kwargs):
         x1, y2, x1, y2 - r, x1, y1 + r, x1, y1,
     ]
     return canvas.create_polygon(points, smooth=True, **kwargs)
+
+
+def normalize_text(value) -> str:
+    """Türkçe uyumlu, büyük/küçük harf duyarsız karşılaştırma metni (İ, I, ı, i eşit sayılır)."""
+    text = str(value or "").replace("İ", "i").replace("I", "i").replace("ı", "i")
+    return " ".join(text.casefold().split())
+
+
+def to_naive(value) -> Optional[datetime]:
+    """Outlook tarihini (yerel saat) saat dilimsiz datetime'a çevirir."""
+    try:
+        return datetime(value.year, value.month, value.day, value.hour, value.minute, value.second)
+    except Exception:
+        return None
+
+
+PR_SMTP_ADDRESS = "http://schemas.microsoft.com/mapi/proptag/0x39FE001F"
 
 
 class RoundedButton(tk.Canvas):
@@ -284,7 +308,7 @@ class ProgressBar(tk.Canvas):
 class FolderSelectDialog(tk.Toplevel):
     """Outlook klasör hiyerarşisinden klasör seçme dialogu."""
 
-    def __init__(self, master, namespace, current_folder_entry_id: str = ""):
+    def __init__(self, master, namespace, current_folder_entry_id: str = "", current_store_id: str = ""):
         super().__init__(master)
         self.title("Outlook Klasörü Seç")
         self.configure(bg=T.BG)
@@ -295,12 +319,17 @@ class FolderSelectDialog(tk.Toplevel):
         self.namespace = namespace
         self.result = None
         self.result_entry_id = current_folder_entry_id
+        self.current_store_id = current_store_id
         self.folder_map = {}  # tree item id -> (folder, entry_id)
+        self._loaded = set()  # alt klasörleri okunmuş düğümler
         self._com_initialized = False
         self._master = master  # Store master for centering
         self._build_ui()
+        self.configure(cursor="watch")
+        self.update()  # pencere, klasörler okunmadan önce ekrana gelsin
         self._load_folders()
         self._select_current()
+        self.configure(cursor="")
         self.grab_set()
         self.protocol("WM_DELETE_WINDOW", self._on_close)
         self.wait_window()
@@ -358,7 +387,9 @@ class FolderSelectDialog(tk.Toplevel):
         RoundedButton(btn_frame, "Seç", self._on_select, kind="primary", width=110, height=38, font_size=10, bg=T.BG).pack(side="right")
 
         # Çift tıkla seç
-        self.tree.bind("<Double-1>", lambda e: self._on_select())
+        self.tree.bind("<Double-1>", self._on_double_click)
+        # Alt klasörler yalnızca düğüm açıldığında okunur
+        self.tree.bind("<<TreeviewOpen>>", self._on_open)
 
         self.update_idletasks()
         self._center(self._master)
@@ -370,18 +401,25 @@ class FolderSelectDialog(tk.Toplevel):
         self.geometry(f"+{max(0, x)}+{max(0, y)}")
 
     def _load_folders(self):
-        """Tüm Outlook klasörlerini ağaç yapısına yükle."""
+        """Yalnızca posta kutularını ve varsayılan kutunun ilk seviyesini yükler."""
         try:
             pythoncom.CoInitialize()
             self._com_initialized = True
+
+            try:
+                default_store_id = self.namespace.DefaultStore.StoreID
+            except Exception:
+                default_store_id = ""
 
             # Kök depoları (Store'lar) al
             stores = self.namespace.Stores
             for i in range(1, stores.Count + 1):
                 try:
                     store = stores.Item(i)
-                    root_folder = store.GetRootFolder()
-                    self._add_folder_to_tree(root_folder, "")
+                    item_id = self._add_node("", store.GetRootFolder())
+                    if item_id and store.StoreID == default_store_id:
+                        self._expand(item_id)
+                        self.tree.item(item_id, open=True)
                 except Exception as e:
                     print(f"Store yükleme hatası: {e}")
                     continue
@@ -389,44 +427,81 @@ class FolderSelectDialog(tk.Toplevel):
             print(f"Klasör yükleme hatası: {e}")
             # Hata durumunda boş tree kalır, kullanıcı kapatır
 
-    def _add_folder_to_tree(self, folder, parent_id: str):
-        """Klasörü ve alt klasörlerini ağaca ekle."""
+    def _add_node(self, parent_id: str, folder) -> Optional[str]:
+        """Tek bir klasörü ağaca ekler; alt klasörlerini henüz okumaz."""
         try:
             name = folder.Name
             entry_id = folder.EntryID
-            # Tüm klasörleri göster (filtreleme yok - kullanıcı karar versin)
             item_id = self.tree.insert(parent_id, "end", text=f"📁 {name}", open=False)
             self.folder_map[item_id] = (folder, entry_id)
-
-            # Alt klasörler
-            try:
-                for j in range(1, folder.Folders.Count + 1):
-                    subfolder = folder.Folders.Item(j)
-                    self._add_folder_to_tree(subfolder, item_id)
-            except Exception:
-                pass
+            # Açma oku görünsün diye geçici alt satır
+            self.tree.insert(item_id, "end", text="Yükleniyor…")
+            return item_id
         except Exception as e:
-            print(f"Klasör ekleme hatası ({getattr(folder, 'Name', '?')}): {e}")
-            pass
+            print(f"Klasör ekleme hatası: {e}")
+            return None
+
+    def _expand(self, item_id: str):
+        """Düğümün alt klasörlerini ilk açılışta okur."""
+        if item_id in self._loaded or item_id not in self.folder_map:
+            return
+        self._loaded.add(item_id)
+        self.tree.delete(*self.tree.get_children(item_id))
+        try:
+            for subfolder in self.folder_map[item_id][0].Folders:
+                self._add_node(item_id, subfolder)
+        except Exception as e:
+            print(f"Alt klasörler okunamadı: {e}")
+
+    def _on_open(self, _event=None):
+        item_id = self.tree.focus()
+        if item_id in self._loaded:
+            return
+        self.configure(cursor="watch")
+        self.update_idletasks()
+        self._expand(item_id)
+        self.configure(cursor="")
+
+    def _on_double_click(self, event):
+        # Açma okuna çift tıklamak klasörü seçmesin
+        if "indicator" in self.tree.identify_element(event.x, event.y):
+            return
+        if self.tree.identify_row(event.y):
+            self._on_select()
 
     def _select_current(self):
-        """Mevcut seçili klasörü ağaçta vurgula."""
+        """Kayıtlı klasörün yalnızca kendi yolunu açıp vurgular."""
         if not self.result_entry_id:
             return
-        for item_id, (_, entry_id) in self.folder_map.items():
-            if entry_id == self.result_entry_id:
+        try:
+            if self.current_store_id:
+                folder = self.namespace.GetFolderFromID(self.result_entry_id, self.current_store_id)
+            else:
+                folder = self.namespace.GetFolderFromID(self.result_entry_id)
+            path = []  # kökten seçili klasöre EntryID listesi
+            while getattr(folder, "Class", None) == 2:  # 2 = olFolder
+                path.insert(0, folder.EntryID)
+                folder = folder.Parent
+
+            item_id = ""
+            for entry_id in path:
+                if item_id:
+                    self._expand(item_id)
+                    self.tree.item(item_id, open=True)
+                item_id = next((child for child in self.tree.get_children(item_id)
+                                if self.folder_map.get(child, (None, None))[1] == entry_id), None)
+                if item_id is None:
+                    return
+            if item_id:
                 self.tree.selection_set(item_id)
+                self.tree.focus(item_id)
                 self.tree.see(item_id)
-                # Ebeveynleri aç
-                parent = self.tree.parent(item_id)
-                while parent:
-                    self.tree.item(parent, open=True)
-                    parent = self.tree.parent(parent)
-                break
+        except Exception as e:
+            print(f"Kayıtlı klasör gösterilemedi: {e}")
 
     def _on_select(self):
         selection = self.tree.selection()
-        if selection:
+        if selection and selection[0] in self.folder_map:
             item_id = selection[0]
             folder, entry_id = self.folder_map[item_id]
             self.result = folder
@@ -445,6 +520,7 @@ class OutlookProcessor:
 
     def __init__(self, reporter):
         self.reporter = reporter
+        self.skip_inline = True
         self.outlook = None
         self.namespace = None
 
@@ -472,121 +548,154 @@ class OutlookProcessor:
             self.reporter.log(f"Gönderilenler klasörü alınamadı: {e}", "error")
             return None
 
-    def get_folder_by_entry_id(self, entry_id: str):
-        """EntryID ile klasör getir."""
+    def get_folder_by_entry_id(self, entry_id: str, store_id: str = ""):
+        """EntryID (ve varsa StoreID) ile klasör getir."""
         try:
+            if store_id:
+                return self.namespace.GetFolderFromID(entry_id, store_id)
             return self.namespace.GetFolderFromID(entry_id)
         except Exception as e:
             self.reporter.log(f"Klasör alınamadı (EntryID): {e}", "error")
             return None
 
-    def search_mails(self, folder, filters: Dict[str, Any]) -> List:
-        """Filtrelere göre mailleri arar."""
-        mails = []
+    def _recipient_text(self, mail) -> str:
+        """Alıcı (To) adları ve e-posta adresleri."""
+        parts = [getattr(mail, "To", "") or ""]
         try:
-            items = folder.Items
-            # Sıralama: SentOn varsa (gönderilenler), ReceivedTime varsa (gelen kutusu)
-            sort_field = "[SentOn]" if "Sent" in str(folder.Name).lower() or folder.DefaultItemType == 0 else "[ReceivedTime]"
+            for r in mail.Recipients:
+                if r.Type != 1:  # 1 = olTo
+                    continue
+                parts.append(r.Name or "")
+                parts.append(r.Address or "")
+                try:
+                    parts.append(r.PropertyAccessor.GetProperty(PR_SMTP_ADDRESS) or "")
+                except Exception:
+                    pass
+        except Exception as e:
+            self.reporter.debug(f"Alıcı bilgisi okunamadı: {e}")
+        return " ; ".join(parts)
+
+    def _sender_text(self, mail) -> str:
+        """Gönderen adı ve e-posta adresi (Exchange dahil)."""
+        parts = [getattr(mail, "SenderName", "") or "", getattr(mail, "SenderEmailAddress", "") or ""]
+        try:
+            if mail.SenderEmailType == "EX":
+                parts.append(mail.Sender.GetExchangeUser().PrimarySmtpAddress or "")
+        except Exception:
+            pass
+        return " ; ".join(parts)
+
+    def search_mails(self, folder, filters: Dict[str, Any]) -> List:
+        """Filtrelere uyan ve istenen türde eki olan mailleri döndürür."""
+        mails = []
+        items = folder.Items
+        # Gönderilen maillerde de ReceivedTime dolu olduğu için tek alan kullanılır
+        try:
+            items.Sort("[ReceivedTime]", True)  # En yeni önce
+            is_sorted = True
+        except Exception:
+            is_sorted = False
+
+        date_from = filters.get("date_from")
+        date_to = filters.get("date_to")
+        if date_to:
+            date_to = date_to.replace(second=59)  # bitiş dakikası dahil
+
+        subject_filter = normalize_text(filters.get("subject"))
+        to_filter = normalize_text(filters.get("to"))
+        sender_filter = normalize_text(filters.get("sender"))
+        attachment_filter = filters.get("attachment_filter", "all")
+        max_mails = filters.get("max_mails", 500)
+
+        self.reporter.log(
+            f"Filtreler - Konu: '{subject_filter}', Alıcı: '{to_filter}', Gönderen: '{sender_filter}', "
+            f"Tarih: {date_from} / {date_to}, Ek: {attachment_filter}", "info")
+
+        checked = skipped_date = skipped_text = skipped_attachment = errors = 0
+        for item in items:
+            if self.reporter.cancelled():
+                raise CancelledError()
+            if len(mails) >= max_mails:
+                self.reporter.log(f"Maksimum mail sayısına ({max_mails}) ulaşıldı.", "warning")
+                break
             try:
-                items.Sort(sort_field, True)  # En yeni önce
-            except Exception:
-                pass
-
-            # Filtre string'i oluştur - SADECE TARİH FİLTRESİ Restrict ile
-            date_filter_parts = []
-
-            # Tarih aralığı - hem SentOn hem ReceivedTime dene
-            if filters.get("date_from"):
-                dt_from = filters["date_from"].strftime("%m/%d/%Y %H:%M %p")
-                date_filter_parts.append(f"[SentOn] >= '{dt_from}'")
-                date_filter_parts.append(f"[ReceivedTime] >= '{dt_from}'")
-            if filters.get("date_to"):
-                dt_to = filters["date_to"].strftime("%m/%d/%Y %H:%M %p")
-                date_filter_parts.append(f"[SentOn] <= '{dt_to}'")
-                date_filter_parts.append(f"[ReceivedTime] <= '{dt_to}'")
-
-            # Metin filtreleri (manuel uygulanacak)
-            subject_filter = filters.get("subject", "").lower() if filters.get("subject") else None
-            to_filter = filters.get("to", "").lower() if filters.get("to") else None
-            sender_filter = filters.get("sender", "").lower() if filters.get("sender") else None
-
-            # Debug: filtre değerlerini logla
-            self.reporter.log(f"Metin filtreleri - Konu: '{subject_filter}', Alıcı: '{to_filter}', Gönderen: '{sender_filter}'", "debug")
-            if not subject_filter and not to_filter and not sender_filter:
-                self.reporter.log("UYARI: Hiçbir metin filtresi girilmemiş! Tüm mailler geçecek.", "warning")
-
-            # Sadece tarih filtresi ile Restrict uygula
-            restricted_items = items
-            if date_filter_parts:
-                date_filter_str = " AND ".join(date_filter_parts)
-                self.reporter.log(f"Tarih filtresi (Restrict): {date_filter_str}", "debug")
-                try:
-                    restricted_items = items.Restrict(date_filter_str)
-                    try:
-                        restricted_count = restricted_items.Count
-                        self.reporter.log(f"Tarih filtresi sonrası öğe sayısı: {restricted_count}", "debug")
-                    except Exception:
-                        pass
-                except Exception as e:
-                    self.reporter.log(f"Tarih Restrict başarısız ({e}), tüm öğeler taranacak", "warning")
-                    restricted_items = items
-            else:
-                self.reporter.log("Tarih filtresi yok, tüm öğeler taranacak", "debug")
-
-            # Mailleri topla - METİN FİLTRELERİ MANUEL UYGULA
-            count = 0
-            max_mails = filters.get("max_mails", 500)
-            checked = 0
-            skipped_by_text_filter = 0
-            skipped_not_mail = 0
-            sample_logged = 0
-            for item in restricted_items:
+                if item.Class != 43:  # olMail
+                    continue
                 checked += 1
-                if count >= max_mails:
-                    break
-                try:
-                    if item.Class == 43:  # olMail
-                        # İlk 3 öğeyi örnek olarak logla
-                        if sample_logged < 3:
-                            sample_logged += 1
-                            self.reporter.log(f"Örnek {sample_logged}: Konu='{(item.Subject or '')[:50]}', Alıcı='{(item.To or '')[:30]}', Gönderen='{(item.SenderName or '')[:30]}'", "debug")
 
-                        # Metin filtrelerini manuel uygula
-                        if subject_filter or to_filter or sender_filter:
-                            subject = (item.Subject or "").lower()
-                            to = (item.To or "").lower()
-                            sender = (item.SenderName or "").lower()
+                # Tarih: Outlook Restrict yerine burada (bölge ayarından bağımsız)
+                if date_from or date_to:
+                    when = to_naive(item.ReceivedTime)
+                    if when is None:
+                        skipped_date += 1
+                        continue
+                    if date_to and when > date_to:
+                        skipped_date += 1
+                        continue
+                    if date_from and when < date_from:
+                        skipped_date += 1
+                        if is_sorted:
+                            break  # kalanların hepsi daha eski
+                        continue
 
-                            match = True
-                            if subject_filter and subject_filter not in subject:
-                                match = False
-                            if to_filter and to_filter not in to:
-                                match = False
-                            if sender_filter and sender_filter not in sender:
-                                match = False
-
-                            if not match:
-                                skipped_by_text_filter += 1
-                                if skipped_by_text_filter <= 3:
-                                    self.reporter.log(f"Elendi: Konu='{(item.Subject or '')[:50]}' (filtre: konu='{subject_filter}', to='{to_filter}', sender='{sender_filter}')", "debug")
-                                continue
-
-                        mails.append(item)
-                        count += 1
-                    else:
-                        skipped_not_mail += 1
-                except Exception as e:
-                    self.reporter.debug(f"Mail işleme hatası: {e}")
+                if subject_filter and subject_filter not in normalize_text(item.Subject):
+                    skipped_text += 1
+                    continue
+                if sender_filter and sender_filter not in normalize_text(self._sender_text(item)):
+                    skipped_text += 1
+                    continue
+                if to_filter and to_filter not in normalize_text(self._recipient_text(item)):
+                    skipped_text += 1
                     continue
 
-            self.reporter.log(f"Taranan: {checked}, Mail öğesi: {checked - skipped_not_mail}, Metin filtresi elenen: {skipped_by_text_filter}, Bulunan: {len(mails)}", "debug")
+                if not self.filter_attachments(self.get_attachments_info(item), attachment_filter):
+                    skipped_attachment += 1
+                    continue
 
-            self.reporter.log(f"{len(mails)} mail bulundu ({folder.Name}).", "ok")
-            return mails
+                mails.append(item)
+            except Exception as e:
+                errors += 1
+                self.reporter.debug(f"Mail okunamadı: {e}")
 
-        except Exception as e:
-            self.reporter.log(f"Arama hatası: {e}", "error")
-            return []
+        self.reporter.log(
+            f"Taranan: {checked}, tarih dışı: {skipped_date}, metin filtresine uymayan: {skipped_text}, "
+            f"uygun eki olmayan: {skipped_attachment}, okunamayan: {errors}", "info")
+        return mails
+
+    def _is_inline(self, mail, att) -> bool:
+        """İmza logosu gibi metne gömülü resim mi?"""
+        if os.path.splitext(att.FileName)[1].lower() not in IMAGE_EXTS:
+            return False
+        try:
+            if att.PropertyAccessor.GetProperty(PR_HIDDEN):
+                return True
+        except Exception:
+            pass
+        try:
+            cid = att.PropertyAccessor.GetProperty(PR_CONTENT_ID)
+            return bool(cid) and f"cid:{cid}" in (mail.HTMLBody or "")
+        except Exception:
+            return False
+
+    def search_tree(self, folder, filters: Dict[str, Any]) -> List:
+        """Klasörü, istenirse alt klasörleriyle birlikte tarar."""
+        mails, stack = [], [folder]
+        limit = filters.get("max_mails", 500)
+        while stack and len(mails) < limit:
+            if self.reporter.cancelled():
+                raise CancelledError()
+            current = stack.pop()
+            try:
+                if current.DefaultItemType == 0:  # yalnızca posta klasörleri
+                    self.reporter.log(f"Taranıyor: {current.Name}", "info")
+                    mails += self.search_mails(current, dict(filters, max_mails=limit - len(mails)))
+                if filters.get("include_subfolders"):
+                    stack.extend(reversed(list(current.Folders)))
+            except CancelledError:
+                raise
+            except Exception as e:
+                self.reporter.log(f"Klasör taranamadı: {e}", "warning")
+        return mails
 
     def get_attachments_info(self, mail) -> List[Dict]:
         """Mailin ek bilgilerini döndürür."""
@@ -594,6 +703,8 @@ class OutlookProcessor:
         try:
             for att in mail.Attachments:
                 if att.Type == 1:  # olByValue = normal dosya eki
+                    if self.skip_inline and self._is_inline(mail, att):
+                        continue
                     attachments.append({
                         "filename": att.FileName,
                         "size": att.Size,
@@ -619,10 +730,16 @@ class OutlookProcessor:
         return filtered
 
     def download_attachments(self, mails: List, download_folder: str, attachment_filter: str,
-                             create_subfolders: bool, progress_callback=None) -> Dict[str, int]:
+                             create_subfolders: bool, progress_callback=None,
+                             skip_downloaded: bool = False) -> Dict[str, int]:
         """Ekleri indirir."""
-        stats = {"total": 0, "downloaded": 0, "skipped": 0, "errors": 0}
+        stats = {"total": 0, "downloaded": 0, "skipped": 0, "errors": 0, "excel_files": []}
         pythoncom.CoInitialize()
+        try:
+            with open(HISTORY_FILE, "r", encoding="utf-8") as fh:
+                history = json.load(fh)
+        except Exception:
+            history = {}
 
         try:
             for i, mail in enumerate(mails):
@@ -650,6 +767,7 @@ class OutlookProcessor:
                         subfolder = download_folder
 
                     os.makedirs(subfolder, exist_ok=True)
+                    mail_key = f"{to_naive(getattr(mail, 'ReceivedTime', None))}|{getattr(mail, 'SenderName', '')}|{mail.Subject}"
 
                     for att_info in filtered_atts:
                         stats["total"] += 1
@@ -657,6 +775,14 @@ class OutlookProcessor:
                             att = att_info["attachment"]
                             filename = att_info["filename"]
                             filepath = os.path.join(subfolder, filename)
+                            key = f"{mail_key}|{filename}|{att.Size}"
+                            old = history.get(key)
+                            if skip_downloaded and old and os.path.exists(old):
+                                stats["skipped"] += 1
+                                if filename.lower().endswith(EXCEL_EXTS):
+                                    stats["excel_files"].append(old)  # birleştirmeye yine de girsin
+                                self.reporter.log(f"Atlandı (daha önce indirildi): {filename}", "info")
+                                continue
 
                             # Aynı isimde dosya varsa yeniden adlandır
                             base, ext = os.path.splitext(filename)
@@ -666,7 +792,10 @@ class OutlookProcessor:
                                 counter += 1
 
                             att.SaveAsFile(filepath)
+                            history[key] = os.path.abspath(filepath)
                             stats["downloaded"] += 1
+                            if filename.lower().endswith(EXCEL_EXTS):
+                                stats["excel_files"].append(os.path.abspath(filepath))
                             self.reporter.log(f"İndirildi: {os.path.basename(filepath)}", "ok")
                         except Exception as e:
                             stats["errors"] += 1
@@ -677,9 +806,190 @@ class OutlookProcessor:
                     stats["errors"] += 1
 
         finally:
+            try:
+                with open(HISTORY_FILE, "w", encoding="utf-8") as fh:
+                    json.dump(history, fh, ensure_ascii=False)
+            except Exception as e:
+                self.reporter.log(f"İndirme geçmişi kaydedilemedi: {e}", "warning")
             pythoncom.CoUninitialize()
 
         return stats
+
+
+# --------------------------------------------------------------------------
+# Excel Birleştirme
+# --------------------------------------------------------------------------
+EXCEL_ERRORS = {
+    -2146826288: "#NULL!", -2146826281: "#DIV/0!", -2146826273: "#VALUE!",
+    -2146826265: "#REF!", -2146826259: "#NAME?", -2146826252: "#NUM!", -2146826246: "#N/A",
+}
+
+
+def clean_cell(value):
+    """Excel'den okunan değeri, yeni dosyaya bozulmadan yazılacak hale getirir."""
+    if value is None:
+        return None
+    if isinstance(value, str):
+        # Baştaki ' işareti metni metin olarak tutar (00123 -> 123 olmaz, = ile başlayan formül olmaz)
+        return "'" + value if value.strip() else None
+    if isinstance(value, datetime):
+        delta = value.replace(tzinfo=None) - datetime(1899, 12, 30)
+        return delta.total_seconds() / 86400
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, int) and value in EXCEL_ERRORS:
+        return "'" + EXCEL_ERRORS[value]
+    return float(value)  # para birimi hücreleri Decimal gelebilir
+
+
+def find_header_row(rows) -> Optional[int]:
+    """Üstteki başlık/açıklama satırlarını atlayıp sütun başlığı satırını bulur."""
+    counts = [sum(1 for v in row if v not in (None, "")) for row in rows[:15]]
+    if not counts or max(counts) == 0:
+        return None
+    limit = max(1, max(counts) * 0.6)
+    return next(i for i, count in enumerate(counts) if count >= limit)
+
+
+def merge_excel_files(files: List[str], output_path: str, reporter, first_sheet_only: bool = False) -> Dict[str, int]:
+    """Dosyaları tek sayfada alt alta birleştirir. Sütunlar başlık adına göre eşleştirilir."""
+    result = {"files": 0, "rows": 0, "errors": 0}
+    columns: List[str] = ["Kaynak Dosya", "Kaynak Sayfa"]
+    keys: Dict[Any, int] = {}      # (başlık, kaçıncı tekrar) -> sütun sırası
+    formats: Dict[int, str] = {}   # sütun sırası -> sayı/tarih biçimi
+    data: List[Dict[int, Any]] = []
+    excel = None
+
+    pythoncom.CoInitialize()
+    try:
+        excel = win32com.client.DispatchEx("Excel.Application")  # açık Excel'inize dokunmaz
+        excel.Visible = False
+        excel.DisplayAlerts = False
+        excel.AskToUpdateLinks = False
+        excel.AutomationSecurity = 3  # mailden gelen dosyalardaki makrolar çalışmaz
+
+        for number, path in enumerate(files, 1):
+            if reporter.cancelled():
+                raise CancelledError()
+            name = os.path.basename(path)
+            reporter.progress(number, len(files), f"Birleştiriliyor: {name}")
+            book = None
+            try:
+                # Password="" : şifreli dosyada pencere açıp beklemek yerine hata verir
+                book = excel.Workbooks.Open(os.path.abspath(path), UpdateLinks=0, ReadOnly=True,
+                                            Password="", Local=True)
+                added = 0
+                for sheet in book.Worksheets:
+                    if sheet.Visible != -1:  # gizli sayfalar alınmaz
+                        continue
+                    used = sheet.UsedRange
+                    values = used.Value
+                    if not isinstance(values, tuple):
+                        values = ((values,),)
+                    header_index = find_header_row(values)
+                    if header_index is None:
+                        continue
+
+                    targets, seen = [], {}
+                    for col, title in enumerate(values[header_index]):
+                        title = " ".join(str(title).split()) if title not in (None, "") else f"Sütun {col + 1}"
+                        base = normalize_text(title)
+                        seen[base] = seen.get(base, 0) + 1
+                        key = (base, seen[base])
+                        has_data = any(row[col] not in (None, "") for row in values[header_index + 1:])
+                        if not has_data and values[header_index][col] in (None, ""):
+                            targets.append(None)  # tamamen boş sütun
+                            continue
+                        if key not in keys:
+                            keys[key] = len(columns)
+                            columns.append(title)
+                        targets.append(keys[key])
+
+                    header = values[header_index]
+                    for row_index in range(header_index + 1, len(values)):
+                        row = values[row_index]
+                        if row == header or all(v in (None, "") for v in row):
+                            continue
+                        record = {0: "'" + name, 1: "'" + sheet.Name}
+                        for col, target in enumerate(targets):
+                            if target is None:
+                                continue
+                            raw = row[col]
+                            record[target] = clean_cell(raw)
+                            if target not in formats and raw not in (None, "") and not isinstance(raw, str):
+                                fmt = used.Cells(row_index + 1, col + 1).NumberFormat
+                                if isinstance(raw, datetime) and fmt in (None, "General"):
+                                    fmt = "dd.mm.yyyy"
+                                if fmt and fmt != "General":
+                                    formats[target] = fmt
+                        data.append(record)
+                        added += 1
+
+                    if first_sheet_only:
+                        break
+
+                result["files"] += 1
+                reporter.log(f"Birleştirmeye eklendi: {name} ({added} satır)", "ok")
+            except CancelledError:
+                raise
+            except Exception as e:
+                result["errors"] += 1
+                reporter.log(f"Birleştirilemedi ({name}): {e}", "error")
+            finally:
+                if book is not None:
+                    book.Close(SaveChanges=False)
+
+        if not data:
+            reporter.log("Birleştirilecek veri bulunamadı.", "warning")
+            return result
+        if len(data) > 1048575:
+            raise ValueError("Toplam satır sayısı Excel sınırını aşıyor. Tarih aralığını daraltın.")
+
+        book = excel.Workbooks.Add()
+        try:
+            sheet = book.Worksheets(1)
+            sheet.Name = "Birleştirilmiş"
+            width = len(columns)
+
+            def block(first_row, last_row):
+                return sheet.Range(sheet.Cells(first_row, 1), sheet.Cells(last_row, width))
+
+            block(1, 1).Value = [["'" + c for c in columns]]
+            for start in range(0, len(data), 5000):
+                if reporter.cancelled():
+                    raise CancelledError()
+                chunk = [[r.get(i) for i in range(width)] for r in data[start:start + 5000]]
+                block(start + 2, start + 1 + len(chunk)).Value = chunk
+
+            for index, fmt in formats.items():
+                try:
+                    sheet.Range(sheet.Cells(2, index + 1), sheet.Cells(len(data) + 1, index + 1)).NumberFormat = fmt
+                except Exception as e:
+                    reporter.debug(f"Biçim uygulanamadı ({columns[index]}): {e}")
+
+            head = block(1, 1)
+            head.Font.Bold = True
+            head.Interior.Color = 0xF7EBDD  # açık mavi (BGR)
+            block(1, len(data) + 1).AutoFilter()
+            sheet.Activate()
+            excel.ActiveWindow.SplitRow = 1
+            excel.ActiveWindow.SplitColumn = 0
+            excel.ActiveWindow.FreezePanes = True
+            sheet.Columns.AutoFit()
+            for i in range(1, width + 1):
+                if sheet.Columns(i).ColumnWidth > 60:
+                    sheet.Columns(i).ColumnWidth = 60
+
+            book.SaveAs(os.path.abspath(output_path), FileFormat=51)  # 51 = .xlsx
+            result["rows"] = len(data)
+        finally:
+            book.Close(SaveChanges=False)
+        return result
+    finally:
+        if excel is not None:
+            excel.Quit()
+        excel = None
+        pythoncom.CoUninitialize()
 
 
 # --------------------------------------------------------------------------
@@ -758,63 +1068,68 @@ class DateEntry(tk.Frame):
         self.var_time.set(dt.strftime("%H:%M"))
 
 
-# --------------------------------------------------------------------------
-# Ek türü seçim dialogu
-# --------------------------------------------------------------------------
-class AttachmentFilterDialog(tk.Toplevel):
-    def __init__(self, master, current_filter: str):
+class PreviewDialog(tk.Toplevel):
+    """Bulunan mailleri listeler; işaretlenenler indirilir."""
+
+    def __init__(self, master, rows: List[Dict]):
         super().__init__(master)
-        self.title("Ek Türü Seç")
-        self.configure(bg=T.BG)
-        self.resizable(False, False)
+        self.title("Önizleme - indirilecek mailleri işaretleyin")
+        self.configure(bg=T.BG, padx=14, pady=14)
+        self.geometry("1050x560")
         self.transient(master)
-        self.result = current_filter
-        self.applied = False
-        self._master = master
+        self.rows = rows
+        self.result: List[Dict] = []
+        self.checked = [True] * len(rows)
 
-        wrap = tk.Frame(self, bg=T.BG, padx=22, pady=20)
-        wrap.pack(fill="both", expand=True)
-        tk.Label(wrap, text="İndirilecek ek türünü seçin", bg=T.BG, fg=T.TEXT, font=ui(13, "bold")).pack(anchor="w")
-        tk.Label(wrap, text="Seçim, bulunan maillerdeki ekler üzerinde filtre uygular.", bg=T.BG, fg=T.MUTED, font=ui(9)).pack(anchor="w", pady=(2, 14))
+        bar = tk.Frame(self, bg=T.BG)
+        bar.pack(side="bottom", fill="x", pady=(12, 0))
+        for text, cmd, kind, side in (("Tümünü Seç", lambda: self._set_all(True), "secondary", "left"),
+                                      ("Seçimi Kaldır", lambda: self._set_all(False), "secondary", "left"),
+                                      ("Seçilenleri İndir", self._apply, "primary", "right"),
+                                      ("Vazgeç", self.destroy, "secondary", "right")):
+            RoundedButton(bar, text, cmd, kind=kind, width=150, height=38, bg=T.BG).pack(side=side, padx=4)
+        self.info = tk.Label(bar, bg=T.BG, fg=T.TEXT_SOFT, font=ui(9))
+        self.info.pack(side="left", padx=12)
 
-        self.filter_var = tk.StringVar(value=current_filter)
-
-        options = [
-            ("all", "📎 Tüm Ekler", "Tüm dosya türlerindeki ekleri indir"),
-            ("excel", "📊 Excel Dosyaları", ".xls, .xlsx, .xlsm, .xlsb, .csv"),
-            ("pdf", "📄 PDF Dosyaları", ".pdf dosyaları"),
-        ]
-
-        for value, label, desc in options:
-            rb_frame = tk.Frame(wrap, bg=T.CARD, highlightthickness=1, highlightbackground=T.BORDER)
-            rb_frame.pack(fill="x", pady=4)
-            rb = tk.Radiobutton(rb_frame, text=label, variable=self.filter_var, value=value,
-                                bg=T.CARD, fg=T.TEXT, font=ui(10, "bold"),
-                                activebackground=T.CARD, activeforeground=T.TEXT,
-                                selectcolor=T.ACCENT_DIM, bd=0, anchor="w", padx=12, pady=8)
-            rb.pack(fill="x")
-            tk.Label(rb_frame, text=desc, bg=T.CARD, fg=T.MUTED, font=ui(8), anchor="w").pack(fill="x", padx=30)
-
-        actions = tk.Frame(wrap, bg=T.BG)
-        actions.pack(fill="x", pady=(16, 0))
-        RoundedButton(actions, "Vazgeç", self.destroy, kind="secondary", width=110, height=38, font_size=10, bg=T.BG).pack(side="right", padx=(8, 0))
-        RoundedButton(actions, "Uygula", self._apply, kind="primary", width=110, height=38, font_size=10, bg=T.BG).pack(side="right")
-
-        self.bind("<Escape>", lambda e: self.destroy())
-        self.update_idletasks()
-        self._center(self._master)
+        columns = (("sec", "✓", 40), ("date", "Tarih", 120), ("sender", "Gönderen", 150),
+                   ("subject", "Konu", 340), ("files", "Ekler", 360))
+        self.tree = ttk.Treeview(self, columns=[c[0] for c in columns], show="headings")
+        for key, title, width in columns:
+            self.tree.heading(key, text=title)
+            self.tree.column(key, width=width, stretch=key in ("subject", "files"))
+        scroll = ttk.Scrollbar(self, orient="vertical", command=self.tree.yview)
+        self.tree.configure(yscrollcommand=scroll.set)
+        scroll.pack(side="right", fill="y")
+        self.tree.pack(side="left", fill="both", expand=True)
+        for i, r in enumerate(rows):
+            self.tree.insert("", "end", iid=str(i),
+                             values=("☑", r["date"], r["sender"], r["subject"], r["files"]))
+        self.tree.bind("<Button-1>", self._click)
+        self.tree.bind("<space>", lambda e: [self._toggle(i) for i in self.tree.selection()])
+        self._update_info()
         self.grab_set()
 
-    def _apply(self):
-        self.result = self.filter_var.get()
-        self.applied = True
-        self.destroy()
+    def _click(self, event):
+        item = self.tree.identify_row(event.y)
+        if item and self.tree.identify_column(event.x) == "#1":
+            self._toggle(item)
 
-    def _center(self, master):
-        w, h = self.winfo_width(), self.winfo_height()
-        x = master.winfo_rootx() + (master.winfo_width() - w) // 2
-        y = master.winfo_rooty() + (master.winfo_height() - h) // 3
-        self.geometry(f"+{max(0, x)}+{max(0, y)}")
+    def _toggle(self, item, value=None):
+        i = int(item)
+        self.checked[i] = not self.checked[i] if value is None else value
+        self.tree.set(item, "sec", "☑" if self.checked[i] else "☐")
+        self._update_info()
+
+    def _set_all(self, value: bool):
+        for item in self.tree.get_children():
+            self._toggle(item, value)
+
+    def _update_info(self):
+        self.info.configure(text=f"{sum(self.checked)} / {len(self.rows)} mail seçili")
+
+    def _apply(self):
+        self.result = [r for r, c in zip(self.rows, self.checked) if c]
+        self.destroy()
 
 
 # --------------------------------------------------------------------------
@@ -825,9 +1140,8 @@ class App(tk.Tk):
         super().__init__()
         self.title("Outlook Mail Arama ve Ek İndirme")
         self.configure(bg=T.BG)
-        self.minsize(1050, 780)
-        self.geometry("1150x850")
-        self._center_window(1150, 850)
+        self.minsize(980, 640)
+        self._center_window(1180, 800)
 
         self.events: queue.Queue = queue.Queue()
         self.cancel_event = threading.Event()
@@ -850,10 +1164,17 @@ class App(tk.Tk):
         # Klasör seçimi ayarları
         self.selected_folder_entry_id = tk.StringVar(value="")
         self.selected_folder_name = tk.StringVar(value="Gönderilenler (Varsayılan)")
+        self.selected_folder_store_id = tk.StringVar(value="")
+
+        self.include_subfolders = tk.BooleanVar(value=False)
+        self.skip_inline = tk.BooleanVar(value=True)
+        self.skip_downloaded = tk.BooleanVar(value=True)
+        self.merge_excel = tk.BooleanVar(value=True)
+        self.first_sheet_only = tk.BooleanVar(value=False)
 
         self._load_settings()
         self._build()
-        self._append_log("Hazır. Klasör seçin, filtreleri ayarlayıp 'Ara ve İndir' butonuna basın.", "info")
+        self._append_log("Hazır. Klasör seçin, filtreleri ayarlayıp 'Ara ve Önizle' butonuna basın.", "info")
         self.after(80, self._drain_events)
         self.protocol("WM_DELETE_WINDOW", self._on_close)
 
@@ -870,286 +1191,251 @@ class App(tk.Tk):
         self.destroy()
 
     def _build(self) -> None:
-        root = tk.Frame(self, bg=T.BG, padx=22, pady=16)
+        self._setup_style()
+        root = tk.Frame(self, bg=T.BG, padx=20, pady=16)
         root.pack(fill="both", expand=True)
-
         self._build_header(root)
-
         body = tk.Frame(root, bg=T.BG)
         body.pack(fill="both", expand=True, pady=(16, 0))
-        body.columnconfigure(0, weight=0, minsize=460)
+        body.columnconfigure(0, minsize=440)
         body.columnconfigure(1, weight=1)
         body.rowconfigure(0, weight=1)
-
-        # SOL PANEL - Kaydırılabilir (Canvas + Scrollbar)
-        left_outer = tk.Frame(body, bg=T.BG)
-        left_outer.grid(row=0, column=0, sticky="nsew", padx=(0, 16))
-        left_outer.rowconfigure(0, weight=1)
-        left_outer.columnconfigure(0, weight=1)
-
-        left_canvas = tk.Canvas(left_outer, bg=T.BG, highlightthickness=0, bd=0)
-        left_canvas.grid(row=0, column=0, sticky="nsew")
-
-        left_scrollbar = tk.Scrollbar(left_outer, orient="vertical", command=left_canvas.yview,
-                                       bg=T.CARD, troughcolor=T.BG, activebackground=T.BORDER_HI,
-                                       bd=0, width=10, relief="flat")
-        left_scrollbar.grid(row=0, column=1, sticky="ns")
-        left_canvas.configure(yscrollcommand=left_scrollbar.set)
-
-        left = tk.Frame(left_canvas, bg=T.BG)
-        left_canvas.create_window((0, 0), window=left, anchor="nw", tags="left_frame")
-
-        def _on_left_configure(event):
-            left_canvas.configure(scrollregion=left_canvas.bbox("all"))
-            left_canvas.itemconfig("left_frame", width=event.width)
-        left.bind("<Configure>", _on_left_configure)
-        left_canvas.bind("<Configure>", lambda e: left_canvas.itemconfig("left_frame", width=e.width))
-
-        # Mouse wheel scroll - sadece canvas üzerindeyken çalışsın
-        def _on_mousewheel(event):
-            left_canvas.yview_scroll(int(-1 * (event.delta / 120)), "units")
-        def _bind_wheel(_):
-            left_canvas.bind_all("<MouseWheel>", _on_mousewheel)
-        def _unbind_wheel(_):
-            left_canvas.unbind_all("<MouseWheel>")
-        left_canvas.bind("<Enter>", _bind_wheel)
-        left_canvas.bind("<Leave>", _unbind_wheel)
-
-        self._build_filters(left)
-        self._build_progress(left)
-
+        left = tk.Frame(body, bg=T.CARD, highlightthickness=1, highlightbackground=T.BORDER)
+        left.grid(row=0, column=0, sticky="nsew", padx=(0, 16))
+        self._build_sidebar(left)
         right = tk.Frame(body, bg=T.BG)
         right.grid(row=0, column=1, sticky="nsew")
-        self._build_log(right)
         self._build_summary(right)
+        self._build_progress(right)
+        self._build_log(right)
+        self.bind("<Control-Return>", lambda e: self._start())
 
-        self._build_footer(root)
+    def _setup_style(self) -> None:
+        style = ttk.Style(self)
+        style.theme_use("default")
+        style.configure("Treeview", background=T.CARD, fieldbackground=T.CARD, foreground=T.TEXT,
+                        borderwidth=0, rowheight=30, font=ui(9))
+        style.configure("Treeview.Heading", background=T.CARD_HI, foreground=T.TEXT,
+                        relief="flat", padding=6, font=ui(9, "bold"))
+        style.map("Treeview", background=[("selected", T.ACCENT_DIM)], foreground=[("selected", T.TEXT)])
 
     def _build_header(self, parent) -> None:
         head = tk.Frame(parent, bg=T.BG)
         head.pack(fill="x")
-
-        brand = tk.Canvas(head, width=44, height=44, bg=T.BG, highlightthickness=0)
-        brand.pack(side="left")
-        round_rect(brand, 2, 2, 42, 42, 12, fill=T.ACCENT_DIM, outline=T.ACCENT)
-        brand.create_text(22, 22, text="📧", fill=T.ACCENT_HI, font=ui(17, "bold"))
-
-        titles = tk.Frame(head, bg=T.BG)
-        titles.pack(side="left", padx=(14, 0))
-        tk.Label(titles, text="Outlook Mail Arama ve Ek İndirme", bg=T.BG, fg=T.TEXT, font=ui(19, "bold")).pack(anchor="w")
-        tk.Label(titles, text="Seçilen Outlook klasöründe filtreleme yapıp ekleri (Excel/PDF/Tümü) toplu indirin",
-                 bg=T.BG, fg=T.MUTED, font=ui(9)).pack(anchor="w", pady=(3, 0))
-
+        tk.Label(head, text="Mail Ek İndirici", bg=T.BG, fg=T.TEXT, font=ui(18, "bold")).pack(side="left")
+        tk.Label(head, text=f"v{APP_VERSION}   Outlook açık olmalıdır", bg=T.BG, fg=T.MUTED,
+                 font=ui(9)).pack(side="left", padx=14, pady=(8, 0))
         self.status_pill = tk.Canvas(head, width=180, height=32, bg=T.BG, highlightthickness=0)
-        self.status_pill.pack(side="right", pady=(6, 0))
+        self.status_pill.pack(side="right")
         self._draw_pill("Hazır", T.MUTED, T.CARD_HI)
 
     def _draw_pill(self, text: str, fg: str, bg: str) -> None:
         c = self.status_pill
         c.delete("all")
-        round_rect(c, 1, 1, 179, 31, 15, fill=bg, outline=fg)
-        c.create_oval(13, 12, 21, 20, fill=fg, outline="")
-        c.create_text(90, 16, text=text, fill=fg, font=ui(9, "bold"))
+        round_rect(c, 1, 1, 179, 31, 15, fill=bg, outline=bg)
+        c.create_oval(14, 12, 22, 20, fill=fg, outline="")
+        c.create_text(96, 16, text=text, fill=T.TEXT, font=ui(9, "bold"))
 
-    def _build_filters(self, parent) -> None:
-        card = Card(parent, "Arama Filtreleri", "Outlook klasörünü ve kriterleri seçin")
-        card.pack(fill="x")
+    def _label(self, parent, text):
+        tk.Label(parent, text=text, bg=T.CARD, fg=T.TEXT_SOFT, font=ui(9)).pack(anchor="w", pady=(10, 4))
 
-        # --- KLASÖR SEÇİMİ ---
-        tk.Label(card.body, text="Outlook Klasörü", bg=T.CARD, fg=T.MUTED, font=ui(9)).pack(anchor="w")
-        folder_row = tk.Frame(card.body, bg=T.CARD)
-        folder_row.pack(fill="x", pady=(4, 12))
-        folder_row.columnconfigure(0, weight=1)
+    def _input(self, parent, var, button=None, command=None, **kw) -> tk.Entry:
+        row = tk.Frame(parent, bg=T.CARD)
+        row.pack(fill="x")
+        if button:
+            RoundedButton(row, button, command, kind="secondary", width=100, height=36,
+                          font_size=9).pack(side="right", padx=(8, 0))
+        wrap = tk.Frame(row, bg=T.BG_SOFT, highlightthickness=1, highlightbackground=T.BG_SOFT,
+                        highlightcolor=T.ACCENT)
+        wrap.pack(side="left", fill="x", expand=True)
+        entry = tk.Entry(wrap, textvariable=var, bg=T.BG_SOFT, fg=T.TEXT, insertbackground=T.TEXT,
+                         readonlybackground=T.BG_SOFT, disabledbackground=T.BG_SOFT,
+                         relief="flat", bd=0, font=ui(10), **kw)
+        entry.pack(fill="x", padx=10, pady=7)
+        return entry
 
-        entry_wrap = tk.Frame(folder_row, bg=T.BG_SOFT, highlightthickness=1, highlightbackground=T.BORDER)
-        entry_wrap.grid(row=0, column=0, sticky="ew", padx=(0, 10))
-        self.folder_entry = tk.Entry(entry_wrap, textvariable=self.selected_folder_name,
-                                      bg=T.BG_SOFT, fg=T.TEXT, insertbackground=T.TEXT,
-                                      relief="flat", font=ui(9), bd=0, state="readonly")
-        self.folder_entry.pack(fill="x", padx=10, pady=8)
+    def _segment(self, parent, options, command) -> dict:
+        row = tk.Frame(parent, bg=T.CARD)
+        row.pack(fill="x", pady=(0, 2))
+        buttons = {}
+        for i, (key, text) in enumerate(options):
+            row.columnconfigure(i, weight=1, uniform="seg")
+            buttons[key] = RoundedButton(row, text, lambda k=key: command(k), kind="secondary",
+                                         width=60, height=32, font_size=9)
+            buttons[key].grid(row=0, column=i, sticky="ew", padx=2)
+        return buttons
 
-        RoundedButton(folder_row, "Klasör Seç…", self._pick_folder, kind="secondary", width=140, height=38, font_size=10, bg=T.CARD).grid(row=0, column=1)
+    @staticmethod
+    def _highlight(buttons, selected) -> None:
+        for key, button in buttons.items():
+            button._kind = "primary" if key == selected else "secondary"
+            button._draw()
 
-        # Konu filtresi
-        tk.Label(card.body, text="Konu içeriyor", bg=T.CARD, fg=T.MUTED, font=ui(9)).pack(anchor="w")
-        subj_wrap = tk.Frame(card.body, bg=T.BG_SOFT, highlightthickness=1, highlightbackground=T.BORDER)
-        subj_wrap.pack(fill="x", pady=(4, 12))
-        self.entry_subject = tk.Entry(subj_wrap, textvariable=self.subject_filter, bg=T.BG_SOFT, fg=T.TEXT,
-                                       insertbackground=T.TEXT, relief="flat", font=ui(9), bd=0)
-        self.entry_subject.pack(fill="x", padx=10, pady=8)
+    def _set_att_filter(self, key) -> None:
+        if not self._running:
+            self.attachment_filter.set(key)
+            self._highlight(self.att_buttons, key)
 
-        # Alıcı filtresi
-        tk.Label(card.body, text="Alıcı (To) içeriyor", bg=T.CARD, fg=T.MUTED, font=ui(9)).pack(anchor="w")
-        to_wrap = tk.Frame(card.body, bg=T.BG_SOFT, highlightthickness=1, highlightbackground=T.BORDER)
-        to_wrap.pack(fill="x", pady=(4, 12))
-        self.entry_to = tk.Entry(to_wrap, textvariable=self.to_filter, bg=T.BG_SOFT, fg=T.TEXT,
-                                  insertbackground=T.TEXT, relief="flat", font=ui(9), bd=0)
-        self.entry_to.pack(fill="x", padx=10, pady=8)
-
-        # Gönderen filtresi
-        tk.Label(card.body, text="Gönderen adı içeriyor", bg=T.CARD, fg=T.MUTED, font=ui(9)).pack(anchor="w")
-        sender_wrap = tk.Frame(card.body, bg=T.BG_SOFT, highlightthickness=1, highlightbackground=T.BORDER)
-        sender_wrap.pack(fill="x", pady=(4, 12))
-        self.entry_sender = tk.Entry(sender_wrap, textvariable=self.sender_filter, bg=T.BG_SOFT, fg=T.TEXT,
-                                      insertbackground=T.TEXT, relief="flat", font=ui(9), bd=0)
-        self.entry_sender.pack(fill="x", padx=10, pady=8)
-
-        # Tarih aralığı
-        tk.Label(card.body, text="Tarih Aralığı (Gönderim/Alım)", bg=T.CARD, fg=T.MUTED, font=ui(9)).pack(anchor="w", pady=(6, 0))
-        date_row = tk.Frame(card.body, bg=T.CARD)
-        date_row.pack(fill="x", pady=(4, 12))
-        date_row.columnconfigure(0, weight=1)
-        date_row.columnconfigure(1, weight=1)
-
-        self.date_from = DateEntry(date_row, "Başlangıç", default_days_ago=30)
-        self.date_from.grid(row=0, column=0, sticky="ew", padx=(0, 6))
-
-        self.date_to = DateEntry(date_row, "Bitiş", default_days_ago=0)
-        self.date_to.grid(row=0, column=1, sticky="ew", padx=(6, 0))
-
-        # Ek türü seçimi
-        tk.Label(card.body, text="İndirilecek Ek Türü", bg=T.CARD, fg=T.MUTED, font=ui(9)).pack(anchor="w", pady=(6, 0))
-        att_row = tk.Frame(card.body, bg=T.CARD)
-        att_row.pack(fill="x", pady=(6, 12))
-
-        self.att_filter_label = tk.Label(att_row, text=self._filter_type_text(), bg=T.CARD, fg=T.TEXT_SOFT, font=ui(9))
-        self.att_filter_label.pack(side="left", fill="x", expand=True)
-
-        RoundedButton(att_row, "Tür Seç…", self._pick_attachment_filter, kind="secondary", width=120, height=38, font_size=10, bg=T.CARD).pack(side="right")
-
-        # İleri ayarlar
-        adv = tk.Frame(card.body, bg=T.CARD)
-        adv.pack(fill="x", pady=(6, 0))
-        adv.columnconfigure(0, weight=1)
-
-        max_row = tk.Frame(adv, bg=T.CARD)
-        max_row.grid(row=0, column=0, sticky="ew", pady=3)
-        tk.Label(max_row, text="Maksimum mail sayısı", bg=T.CARD, fg=T.MUTED, font=ui(9)).pack(side="left")
-        spin = tk.Spinbox(max_row, from_=10, to=2000, textvariable=self.max_mails, width=6,
-                          bg=T.BG_SOFT, fg=T.TEXT, buttonbackground=T.CARD_HI, relief="flat",
-                          insertbackground=T.TEXT, font=ui(9), justify="center")
-        spin.pack(side="left", padx=(8, 4))
-
-        Switch(adv, "Her mail için alt klasör oluştur (Tarih_Konu)", self.create_subfolders.get(),
-               lambda v: self.create_subfolders.set(v), bg=T.CARD).grid(row=1, column=0, sticky="w", pady=3)
-        Switch(adv, "İndirme sonrası klasörü aç", self.open_folder_after.get(),
-               lambda v: self.open_folder_after.set(v), bg=T.CARD).grid(row=2, column=0, sticky="w", pady=3)
-        Switch(adv, "Ayrıntılı kayıt (debug)", self.debug_mode.get(),
-               lambda v: self.debug_mode.set(v), bg=T.CARD).grid(row=3, column=0, sticky="w", pady=3)
-
-        # İndirme klasörü
-        tk.Label(card.body, text="İndirme Klasörü", bg=T.CARD, fg=T.MUTED, font=ui(9)).pack(anchor="w", pady=(12, 0))
-        folder_row2 = tk.Frame(card.body, bg=T.CARD)
-        folder_row2.pack(fill="x", pady=(6, 0))
-
-        entry_wrap2 = tk.Frame(folder_row2, bg=T.BG_SOFT, highlightthickness=1, highlightbackground=T.BORDER)
-        entry_wrap2.pack(side="left", fill="x", expand=True)
-        self.entry_folder = tk.Entry(entry_wrap2, textvariable=self.download_folder, bg=T.BG_SOFT, fg=T.TEXT,
-                                      insertbackground=T.TEXT, relief="flat", font=ui(9), bd=0)
-        self.entry_folder.pack(fill="x", padx=10, pady=8)
-
-        RoundedButton(folder_row2, "Gözat…", self._browse_folder, kind="secondary", width=110, height=38, font_size=10, bg=T.CARD).pack(side="left", padx=(10, 0))
-
-    def _build_progress(self, parent) -> None:
-        card = Card(parent, "İlerleme")
-        card.pack(fill="both", expand=True, pady=(14, 0))
-
-        top = tk.Frame(card.body, bg=T.CARD)
-        top.pack(fill="x")
-        self.activity = tk.Label(top, text="Hazır. Klasör ve filtreleri seçip 'Ara ve İndir'e basın.",
-                                  bg=T.CARD, fg=T.TEXT_SOFT, font=ui(9), anchor="w")
-        self.activity.pack(side="left", fill="x", expand=True)
-        self.elapsed_label = tk.Label(top, text="00:00", bg=T.CARD, fg=T.MUTED, font=(T.MONO, 10))
-        self.elapsed_label.pack(side="right")
-
-        self.bar = ProgressBar(card.body, height=8, bg=T.CARD)
-        self.bar.pack(fill="x", pady=(8, 12))
-
-        self.progress_detail = tk.Label(card.body, text="", bg=T.CARD, fg=T.TEXT_SOFT, font=ui(8), anchor="w")
-        self.progress_detail.pack(fill="x", pady=(0, 8))
-
-        actions = tk.Frame(card.body, bg=T.CARD)
-        actions.pack(fill="x", pady=(8, 0))
-        self.start_btn = RoundedButton(actions, "Ara ve İndir", self._start, kind="primary",
-                                       width=220, height=48, radius=12, font_size=11, bg=T.CARD)
-        self.start_btn.pack(side="left")
-        self.cancel_btn = RoundedButton(actions, "İptal", self._cancel, kind="danger",
-                                        width=130, height=48, radius=12, bg=T.CARD)
-        self.cancel_btn.pack(side="left", padx=(12, 0))
+    def _build_sidebar(self, parent) -> None:
+        bottom = tk.Frame(parent, bg=T.CARD, padx=16, pady=14)
+        bottom.pack(side="bottom", fill="x")
+        self.start_btn = RoundedButton(bottom, "Ara ve Önizle", self._start, height=46, width=270, font_size=11)
+        self.start_btn.pack(side="left", fill="x", expand=True)
+        self.cancel_btn = RoundedButton(bottom, "İptal", self._cancel, kind="secondary", width=100, height=46)
+        self.cancel_btn.pack(side="left", padx=(10, 0))
         self.cancel_btn.set_enabled(False)
-        self.open_dir_btn = RoundedButton(actions, "Klasörü Aç", self._open_folder, kind="ghost",
-                                          width=140, height=48, radius=12, bg=T.CARD)
-        self.open_dir_btn.pack(side="right")
-        self.open_dir_btn.set_enabled(False)
 
-    def _build_log(self, parent) -> None:
-        card = Card(parent, "Canlı Günlük")
-        card.pack(fill="both", expand=True)
-
-        content = tk.Frame(card.body, bg=T.CARD)
-        content.pack(fill="both", expand=True)
-        content.rowconfigure(1, weight=1)
-        content.columnconfigure(0, weight=1)
-
-        head = tk.Frame(content, bg=T.CARD)
-        head.grid(row=0, column=0, sticky="ew", pady=(0, 8))
-        head.columnconfigure(0, weight=1)
-        tk.Label(head, text="Outlook bağlantısı ve indirme işlemleri", bg=T.CARD, fg=T.MUTED, font=ui(8)).grid(row=0, column=0, sticky="w")
-        RoundedButton(head, "Temizle", self._clear_log, kind="ghost", width=90, height=30, font_size=9, bg=T.CARD).grid(row=0, column=1, sticky="e")
-
-        wrap = tk.Frame(content, bg=T.LOG_BG, highlightthickness=1, highlightbackground=T.BORDER)
-        wrap.grid(row=1, column=0, sticky="nsew")
-        self.log = tk.Text(wrap, bg=T.LOG_BG, fg=T.TEXT_SOFT, relief="flat", bd=0,
-                           font=(T.MONO, 9), wrap="word", padx=12, pady=10,
-                           insertbackground=T.TEXT, state="disabled")
-        scroll = tk.Scrollbar(wrap, command=self.log.yview, bg=T.CARD, troughcolor=T.LOG_BG,
-                              activebackground=T.BORDER_HI, bd=0, width=10, relief="flat")
-        self.log.configure(yscrollcommand=scroll.set)
-        self.log.pack(side="left", fill="both", expand=True)
+        tabbar = tk.Frame(parent, bg=T.CARD, padx=14, pady=12)
+        tabbar.pack(fill="x")
+        holder = tk.Frame(parent, bg=T.CARD)
+        holder.pack(fill="both", expand=True)
+        canvas = tk.Canvas(holder, bg=T.CARD, highlightthickness=0, width=400, height=100)
+        scroll = ttk.Scrollbar(holder, orient="vertical", command=canvas.yview)
+        canvas.configure(yscrollcommand=scroll.set)
         scroll.pack(side="right", fill="y")
+        canvas.pack(side="left", fill="both", expand=True)
+        pages = {k: tk.Frame(canvas, bg=T.CARD, padx=16) for k in ("search", "options")}
+        window = canvas.create_window(0, 0, window=pages["search"], anchor="nw")
 
-        self.log.tag_configure("time", foreground=T.MUTED)
-        self.log.tag_configure("info", foreground="#c2cbd8")
-        self.log.tag_configure("ok", foreground=T.OK)
-        self.log.tag_configure("warning", foreground=T.WARN)
-        self.log.tag_configure("error", foreground=T.ERR)
-        self.log.tag_configure("step", foreground=T.ACCENT_HI)
-        self.log.tag_configure("debug", foreground=T.MUTED)
+        def resize(_=None):
+            canvas.itemconfigure(window, width=canvas.winfo_width())
+            canvas.configure(scrollregion=canvas.bbox("all"))
+        canvas.bind("<Configure>", resize)
+        for page in pages.values():
+            page.bind("<Configure>", resize)
+
+        def wheel(e):
+            if canvas.yview() != (0.0, 1.0):
+                canvas.yview_scroll(int(-e.delta / 120), "units")
+        canvas.bind("<Enter>", lambda e: canvas.bind_all("<MouseWheel>", wheel))
+        canvas.bind("<Leave>", lambda e: canvas.unbind_all("<MouseWheel>"))
+
+        def show(key):
+            canvas.itemconfigure(window, window=pages[key])
+            canvas.yview_moveto(0)
+            self._highlight(tabs, key)
+        tabs = self._segment(tabbar, (("search", "Arama"), ("options", "Seçenekler")), show)
+        self._highlight(tabs, "search")
+        self._build_search_page(pages["search"])
+        self._build_options_page(pages["options"])
+
+    def _build_search_page(self, page) -> None:
+        self._label(page, "Outlook klasörü")
+        self.folder_entry = self._input(page, self.selected_folder_name, "Seç…", self._pick_folder,
+                                        state="readonly")
+        self._label(page, "Konu içeriyor")
+        self.entry_subject = self._input(page, self.subject_filter)
+        self._label(page, "Alıcı içeriyor")
+        self.entry_to = self._input(page, self.to_filter)
+        self._label(page, "Gönderen içeriyor")
+        self.entry_sender = self._input(page, self.sender_filter)
+
+        self._label(page, "Tarih aralığı")
+        self.date_buttons = self._segment(page, [(n, n) for n in ("Bugün", "Dün", "Bu hafta", "Bu ay", "30 gün")],
+                                          self._quick_date)
+        dates = tk.Frame(page, bg=T.CARD)
+        dates.pack(fill="x", pady=(6, 0))
+        dates.columnconfigure((0, 1), weight=1)
+        self.date_from = DateEntry(dates, "Başlangıç", default_days_ago=30)
+        self.date_from.grid(row=0, column=0, sticky="ew", padx=(0, 6))
+        self.date_to = DateEntry(dates, "Bitiş")
+        self.date_to.grid(row=0, column=1, sticky="ew", padx=(6, 0))
+        self._highlight(self.date_buttons, "30 gün")
+        for var in (self.date_from.var_date, self.date_to.var_date):
+            var.trace_add("write", lambda *_: self._highlight(self.date_buttons, None))
+
+        self._label(page, "Ek türü")
+        self.att_buttons = self._segment(page, (("all", "Tümü"), ("excel", "Excel"), ("pdf", "PDF")),
+                                         self._set_att_filter)
+        self._highlight(self.att_buttons, self.attachment_filter.get())
+        self._label(page, "İndirme klasörü")
+        self.entry_folder = self._input(page, self.download_folder, "Gözat…", self._browse_folder)
+
+    def _build_options_page(self, page) -> None:
+        groups = (
+            ("Arama", (("Alt klasörleri de tara", self.include_subfolders),
+                       ("İmza logolarını atla", self.skip_inline),
+                       ("Daha önce indirilenleri atla", self.skip_downloaded))),
+            ("İndirme", (("Her mail için alt klasör oluştur", self.create_subfolders),
+                         ("Bitince klasörü aç", self.open_folder_after))),
+            ("Excel", (("Dosyaları tek dosyada birleştir", self.merge_excel),
+                       ("Sadece ilk sayfayı al", self.first_sheet_only))),
+            ("Gelişmiş", (("Ayrıntılı kayıt", self.debug_mode),)),
+        )
+        for title, items in groups:
+            tk.Label(page, text=title, bg=T.CARD, fg=T.TEXT, font=ui(11, "bold")).pack(anchor="w", pady=(12, 6))
+            for text, var in items:
+                Switch(page, text, var.get(), var.set).pack(anchor="w", pady=3)
+        self._label(page, "Maksimum mail sayısı")
+        tk.Spinbox(page, from_=10, to=2000, textvariable=self.max_mails, width=8, bg=T.BG_SOFT, fg=T.TEXT,
+                   buttonbackground=T.CARD_HI, insertbackground=T.TEXT, relief="flat",
+                   font=ui(10)).pack(anchor="w", pady=(0, 12))
 
     def _build_summary(self, parent) -> None:
-        self.summary_card = Card(parent, "Sonuç Özeti")
-        self.summary_card.pack(fill="x", pady=(14, 0))
-
-        grid = tk.Frame(self.summary_card.body, bg=T.CARD)
+        grid = tk.Frame(parent, bg=T.BG)
         grid.pack(fill="x")
-        for i in range(4):
-            grid.columnconfigure(i, weight=1)
-
         self.summary_values = {}
-        for i, (key, label) in enumerate((("mails_found", "BULUNAN MAİL"), ("attachments", "EK SAYISI"),
-                                           ("downloaded", "İNDİRİLEN"), ("errors", "HATA"))):
-            cell = tk.Frame(grid, bg=T.CARD)
-            cell.grid(row=0, column=i, sticky="w", padx=(0, 12))
-            tk.Label(cell, text=label, bg=T.CARD, fg=T.MUTED, font=ui(7)).pack(anchor="w")
-            value = tk.Label(cell, text="—", bg=T.CARD, fg=T.TEXT, font=(T.FONT_SEMI, 15))
-            value.pack(anchor="w", pady=(2, 0))
-            self.summary_values[key] = value
+        for i, (key, label) in enumerate((("mails_found", "Bulunan mail"), ("attachments", "Ek"),
+                                          ("downloaded", "İndirilen"), ("errors", "Hata"))):
+            grid.columnconfigure(i, weight=1, uniform="stat")
+            card = Card(grid)
+            card.grid(row=0, column=i, sticky="ew", padx=(0 if i == 0 else 5, 0 if i == 3 else 5))
+            self.summary_values[key] = tk.Label(card.body, text="—", bg=T.CARD, fg=T.TEXT, font=ui(22, "bold"))
+            self.summary_values[key].pack(anchor="w")
+            tk.Label(card.body, text=label, bg=T.CARD, fg=T.MUTED, font=ui(9)).pack(anchor="w")
 
-        self.summary_note = tk.Label(self.summary_card.body, text="Henüz arama yapılmadı.",
-                                      bg=T.CARD, fg=T.MUTED, font=ui(8), anchor="w")
-        self.summary_note.pack(fill="x", pady=(10, 0))
+    def _build_progress(self, parent) -> None:
+        card = Card(parent)
+        card.pack(fill="x", pady=12)
+        top = tk.Frame(card.body, bg=T.CARD)
+        top.pack(fill="x")
+        self.elapsed_label = tk.Label(top, text="00:00", bg=T.CARD, fg=T.MUTED, font=(T.MONO, 10))
+        self.elapsed_label.pack(side="right")
+        self.activity = tk.Label(top, text="Filtreleri ayarlayıp aramayı başlatın (Ctrl+Enter).",
+                                 bg=T.CARD, fg=T.TEXT, font=ui(10), anchor="w")
+        self.activity.pack(side="left", fill="x", expand=True)
+        self.bar = ProgressBar(card.body, height=6)
+        self.bar.pack(fill="x", pady=10)
+        self.progress_detail = tk.Label(card.body, text="", bg=T.CARD, fg=T.TEXT_SOFT, font=ui(8), anchor="w")
+        self.progress_detail.pack(fill="x")
+        row = tk.Frame(card.body, bg=T.CARD)
+        row.pack(fill="x")
+        self.open_dir_btn = RoundedButton(row, "Klasörü Aç", self._open_folder, kind="ghost", width=120, height=34)
+        self.open_dir_btn.pack(side="right")
+        self.open_dir_btn.set_enabled(False)
+        self.summary_note = tk.Label(row, text="Henüz arama yapılmadı.", bg=T.CARD, fg=T.MUTED,
+                                     font=ui(9), anchor="w", justify="left", wraplength=360)
+        self.summary_note.pack(side="left", fill="x", expand=True)
 
-    def _build_footer(self, parent) -> None:
-        foot = tk.Frame(parent, bg=T.BG)
-        foot.pack(fill="x", pady=(10, 0))
-        tk.Label(foot, text=f"v{APP_VERSION}  ·  Outlook Mail Ek İndirici",
-                 bg=T.BG, fg=T.MUTED, font=ui(8)).pack(side="left")
-        tk.Label(foot, text="Outlook açık ve oturum açmış olmalıdır.",
-                 bg=T.BG, fg=T.MUTED, font=ui(8)).pack(side="right")
+    def _build_log(self, parent) -> None:
+        card = Card(parent)
+        card.pack(fill="both", expand=True)
+        head = tk.Frame(card.body, bg=T.CARD)
+        head.pack(fill="x", pady=(0, 8))
+        tk.Label(head, text="İşlem günlüğü", bg=T.CARD, fg=T.TEXT, font=ui(11, "bold")).pack(side="left")
+        RoundedButton(head, "Temizle", self._clear_log, kind="ghost", width=80, height=28,
+                      font_size=9).pack(side="right")
+        self.log = tk.Text(card.body, bg=T.LOG_BG, fg=T.TEXT_SOFT, relief="flat", bd=0, height=8, width=40,
+                           font=(T.MONO, 9), wrap="word", padx=12, pady=10, state="disabled")
+        scroll = ttk.Scrollbar(card.body, command=self.log.yview)
+        self.log.configure(yscrollcommand=scroll.set)
+        scroll.pack(side="right", fill="y")
+        self.log.pack(side="left", fill="both", expand=True)
+        for tag, color in (("time", T.MUTED), ("info", T.TEXT_SOFT), ("ok", T.OK), ("warning", T.WARN),
+                           ("error", T.ERR), ("step", T.ACCENT_HI), ("debug", T.MUTED)):
+            self.log.tag_configure(tag, foreground=color)
 
-    def _filter_type_text(self) -> str:
-        texts = {"all": "📎 Tüm Ekler", "excel": "📊 Excel Dosyaları (.xls, .xlsx, .csv)", "pdf": "📄 PDF Dosyaları"}
-        return texts.get(self.attachment_filter.get(), "📎 Tüm Ekler")
+    def _quick_date(self, name: str) -> None:
+        if self._running:
+            return
+        today = datetime.now().replace(hour=0, minute=0, second=0, microsecond=0)
+        start = {"Bugün": today, "Dün": today - timedelta(days=1),
+                 "Bu hafta": today - timedelta(days=today.weekday()),
+                 "Bu ay": today.replace(day=1), "30 gün": today - timedelta(days=30)}[name]
+        end = start if name == "Dün" else today
+        self.date_from.set_datetime(start)
+        self.date_to.set_datetime(end.replace(hour=23, minute=59))
+        self._highlight(self.date_buttons, name)
 
     def _browse_folder(self) -> None:
         current = self.download_folder.get().strip()
@@ -1174,10 +1460,15 @@ class App(tk.Tk):
             return
 
         # Dialog aç - dialog kapanınca CoUninitialize yapacak
-        dlg = FolderSelectDialog(self, namespace, self.selected_folder_entry_id.get())
+        dlg = FolderSelectDialog(self, namespace, self.selected_folder_entry_id.get(),
+                                 self.selected_folder_store_id.get())
         if dlg.result is not None:
             self.namespace = namespace  # Worker için sakla
             self.selected_folder_entry_id.set(dlg.result_entry_id)
+            try:
+                self.selected_folder_store_id.set(dlg.result.StoreID)
+            except Exception:
+                self.selected_folder_store_id.set("")
             self.selected_folder_name.set(dlg.result.Name)
             self.folder_entry.configure(state="normal")
             self.folder_entry.delete(0, tk.END)
@@ -1187,13 +1478,6 @@ class App(tk.Tk):
         else:
             # İptal edildiyse COM'u temizle
             pythoncom.CoUninitialize()
-
-    def _pick_attachment_filter(self) -> None:
-        dlg = AttachmentFilterDialog(self, self.attachment_filter.get())
-        self.wait_window(dlg)
-        if dlg.applied:
-            self.attachment_filter.set(dlg.result)
-            self.att_filter_label.configure(text=self._filter_type_text())
 
     def _clear_log(self) -> None:
         self.log.configure(state="normal")
@@ -1223,7 +1507,7 @@ class App(tk.Tk):
         self._running = running
         self.start_btn.set_enabled(not running)
         self.cancel_btn.set_enabled(running)
-        self.start_btn.set_text("İşlem sürüyor…" if running else "Ara ve İndir")
+        self.start_btn.set_text("İşlem sürüyor…" if running else "Ara ve Önizle")
         self.entry_folder.configure(state="disabled" if running else "normal")
         self.entry_subject.configure(state="disabled" if running else "normal")
         self.entry_to.configure(state="disabled" if running else "normal")
@@ -1254,6 +1538,12 @@ class App(tk.Tk):
         date_from = self.date_from.get_datetime()
         date_to = self.date_to.get_datetime()
 
+        for entry, value in ((self.date_from, date_from), (self.date_to, date_to)):
+            text = entry.var_date.get().strip() + entry.var_time.get().strip()
+            if value is None and entry.var_date.get().strip():
+                messagebox.showwarning("Tarih hatası", f"Geçersiz tarih/saat: {text}\nBiçim: GG.AA.YYYY ve SS:DD")
+                return
+
         if date_from and date_to and date_from > date_to:
             messagebox.showwarning("Tarih hatası", "Başlangıç tarihi bitiş tarihinden sonra olamaz.")
             return
@@ -1269,6 +1559,10 @@ class App(tk.Tk):
             "date_from": date_from,
             "date_to": date_to,
             "max_mails": self.max_mails.get(),
+            "attachment_filter": self.attachment_filter.get(),
+            "store_id": self.selected_folder_store_id.get(),
+            "include_subfolders": self.include_subfolders.get(),
+            "skip_inline": self.skip_inline.get(),
         }
 
         self.cancel_event.clear()
@@ -1290,6 +1584,7 @@ class App(tk.Tk):
         reporter = GuiReporter(self.events, self.cancel_event, verbose=self.debug_mode.get())
         processor = OutlookProcessor(reporter)
         self.processor = processor
+        processor.skip_inline = filters["skip_inline"]
 
         try:
             if not processor.connect():
@@ -1298,10 +1593,12 @@ class App(tk.Tk):
 
             # Klasörü belirle
             if selected_folder_entry_id:
-                target_folder = processor.get_folder_by_entry_id(selected_folder_entry_id)
+                target_folder = processor.get_folder_by_entry_id(
+                    selected_folder_entry_id, filters.get("store_id", ""))
                 if target_folder is None:
-                    reporter.error("Seçili klasör bulunamadı. Varsayılan (Gönderilenler) kullanılacak.")
-                    target_folder = processor.get_sent_folder()
+                    # Yanlış klasörde arama yapmamak için dur
+                    reporter.error("Seçili klasör bulunamadı. Lütfen klasörü yeniden seçin.")
+                    return
             else:
                 target_folder = processor.get_sent_folder()
 
@@ -1313,43 +1610,86 @@ class App(tk.Tk):
 
             # Arama
             reporter.log("Mailler aranıyor…", "step")
-            mails = processor.search_mails(target_folder, filters)
+            mails = processor.search_tree(target_folder, filters)
 
             if not mails:
-                reporter.log("Filtreye uygun mail bulunamadı.", "warning")
+                reporter.log("Filtreye uygun ve eki olan mail bulunamadı.", "warning")
                 reporter.finished({"mails_found": 0, "attachments": 0, "downloaded": 0, "errors": 0})
                 return
 
-            reporter.log(f"{len(mails)} mail bulundu. Ekler kontrol ediliyor…", "ok")
-
-            total_atts = 0
+            rows = []
             for mail in mails:
-                atts = processor.get_attachments_info(mail)
-                filtered = processor.filter_attachments(atts, self.attachment_filter.get())
-                total_atts += len(filtered)
+                names = [a["filename"] for a in processor.filter_attachments(
+                    processor.get_attachments_info(mail), filters["attachment_filter"])]
+                when = to_naive(mail.ReceivedTime)
+                rows.append({"id": mail.EntryID, "store": mail.Parent.StoreID,
+                             "date": f"{when:%d.%m.%Y %H:%M}" if when else "",
+                             "sender": mail.SenderName or "", "subject": mail.Subject or "",
+                             "files": ", ".join(names), "count": len(names)})
+            reporter.events.put(("preview", rows))
 
-            if total_atts == 0:
-                reporter.log("Filtreye uygun ek bulunamadı.", "warning")
-                reporter.finished({"mails_found": len(mails), "attachments": 0, "downloaded": 0, "errors": 0})
+        except CancelledError:
+            reporter.events.put(("cancelled", None))
+        except Exception as e:
+            reporter.error(f"Beklenmeyen hata: {e}")
+
+    def _show_preview(self, rows: List[Dict]) -> None:
+        dlg = PreviewDialog(self, rows)
+        self.wait_window(dlg)
+        if not dlg.result:
+            self.activity.configure(text="İndirme yapılmadı.", fg=T.MUTED)
+            self.summary_note.configure(text="Önizleme kapatıldı, dosya indirilmedi.", fg=T.MUTED)
+            self._draw_pill("Hazır", T.MUTED, T.CARD_HI)
+            return
+        options = (self.download_folder.get().strip(), self.attachment_filter.get(),
+                   self.create_subfolders.get(), self.skip_downloaded.get(),
+                   self.skip_inline.get(), self.debug_mode.get(),
+                   self.merge_excel.get(), self.first_sheet_only.get())
+        self.cancel_event.clear()
+        self._set_running(True)
+        self._draw_pill("Çalışıyor", T.ACCENT, T.ACCENT_DIM)
+        self.started_at = time.time()
+        self._tick_elapsed()
+        self.worker = threading.Thread(target=self._download_worker, args=(dlg.result, options), daemon=True)
+        self.worker.start()
+
+    def _download_worker(self, rows: List[Dict], options: tuple) -> None:
+        folder, att_filter, subfolders, skip_old, skip_inline, debug, merge, first_only = options
+        reporter = GuiReporter(self.events, self.cancel_event, verbose=debug)
+        processor = OutlookProcessor(reporter)
+        processor.skip_inline = skip_inline
+
+        def progress_cb(current, total, subject):
+            if reporter.cancelled():
+                raise CancelledError()
+            reporter.progress(current, total, subject)
+
+        try:
+            if not processor.connect():
+                reporter.error("Outlook'a bağlanılamadı.")
                 return
-
-            reporter.log(f"{total_atts} ek indirilecek. İndirme başlıyor…", "step")
-
-            def progress_cb(current, total, subject):
-                if reporter.cancelled():
-                    raise CancelledError()
-                reporter.progress(current, total, subject)
-
-            stats = processor.download_attachments(
-                mails,
-                self.download_folder.get().strip(),
-                self.attachment_filter.get(),
-                self.create_subfolders.get(),
-                progress_cb
-            )
+            mails = [processor.namespace.GetItemFromID(r["id"], r["store"]) for r in rows]
+            stats = processor.download_attachments(mails, folder, att_filter, subfolders,
+                                                   progress_cb, skip_old)
             stats["mails_found"] = len(mails)
-            reporter.finished(stats)
+            stats["attachments"] = stats["total"]
 
+            excel_files = list(dict.fromkeys(stats["excel_files"]))
+            if merge and excel_files:
+                reporter.log(f"{len(excel_files)} Excel dosyası birleştiriliyor…", "step")
+                output = os.path.join(folder, f"{MERGED_PREFIX}{datetime.now():%Y-%m-%d_%H%M%S}.xlsx")
+                try:
+                    merged = merge_excel_files(excel_files, output, reporter, first_only)
+                    stats["errors"] += merged["errors"]
+                    if merged["rows"]:
+                        stats["merged_path"] = output
+                        stats["merged_rows"] = merged["rows"]
+                except CancelledError:
+                    raise
+                except Exception as e:
+                    stats["errors"] += 1
+                    reporter.log(f"Birleştirme hatası: {e}", "error")
+            reporter.finished(stats)
         except CancelledError:
             reporter.events.put(("cancelled", None))
         except Exception as e:
@@ -1383,6 +1723,16 @@ class App(tk.Tk):
             self.bar.set_value(current / total if total > 0 else 0)
             self.activity.configure(text=f"İşleniyor: {current}/{total}", fg=T.TEXT_SOFT)
             self.progress_detail.configure(text=f"{subject[:60]}" + ("…" if len(subject) > 60 else ""))
+        elif kind == "preview":
+            rows = event[1]
+            self._set_running(False)
+            self.bar.set_mode("idle")
+            self.started_at = None
+            self._draw_pill("Seçim bekliyor", T.WARN, T.WARN_DIM)
+            self.activity.configure(text=f"{len(rows)} mail bulundu. İndirilecekleri seçin.", fg=T.WARN)
+            self.summary_values["mails_found"].configure(text=str(len(rows)))
+            self.summary_values["attachments"].configure(text=str(sum(r["count"] for r in rows)))
+            self.after(50, lambda: self._show_preview(rows))
         elif kind == "finished":
             self._on_finished(event[1])
         elif kind == "cancelled":
@@ -1413,12 +1763,22 @@ class App(tk.Tk):
             note = f"{downloaded} dosya indirildi, {errors} hata oluştu."
             color = T.WARN if downloaded > 0 else T.ERR
 
+        merged_path = stats.get("merged_path")
+        if merged_path:
+            note += f" Birleştirildi: {stats['merged_rows']} satır."
+            self._append_log(f"Birleştirilmiş dosya: {merged_path}", "ok")
+
         self.summary_note.configure(
             text=f"{note} · {datetime.now():%d.%m.%Y %H:%M}",
             fg=color,
         )
         self._append_log(f"İşlem tamamlandı: {downloaded} indirildi, {errors} hata.", "ok" if errors == 0 else "warning")
         self.open_dir_btn.set_enabled(True)
+        skipped = stats.get("skipped", 0)
+        if skipped:
+            self._append_log(f"{skipped} ek daha önce indirildiği için atlandı.", "info")
+        if self.open_folder_after.get() and (downloaded or merged_path):
+            self._open_folder()
 
     def _finish(self, pill: str, color: str, bg: str, duration: Optional[float] = None) -> None:
         if duration is None and self.started_at is not None:
@@ -1464,8 +1824,13 @@ class App(tk.Tk):
             self.create_subfolders.set(bool(data.get("create_subfolders", True)))
             self.open_folder_after.set(bool(data.get("open_folder_after", True)))
             self.debug_mode.set(bool(data.get("debug_mode", False)))
+            for name in ("include_subfolders", "skip_inline", "skip_downloaded",
+                         "merge_excel", "first_sheet_only"):
+                var = getattr(self, name)
+                var.set(bool(data.get(name, var.get())))
             self.selected_folder_entry_id.set(data.get("selected_folder_entry_id", ""))
             self.selected_folder_name.set(data.get("selected_folder_name", "Gönderilenler (Varsayılan)"))
+            self.selected_folder_store_id.set(data.get("selected_folder_store_id", ""))
         except Exception:
             pass
 
@@ -1482,8 +1847,14 @@ class App(tk.Tk):
                     "create_subfolders": self.create_subfolders.get(),
                     "open_folder_after": self.open_folder_after.get(),
                     "debug_mode": self.debug_mode.get(),
+                    "include_subfolders": self.include_subfolders.get(),
+                    "skip_inline": self.skip_inline.get(),
+                    "skip_downloaded": self.skip_downloaded.get(),
+                    "merge_excel": self.merge_excel.get(),
+                    "first_sheet_only": self.first_sheet_only.get(),
                     "selected_folder_entry_id": self.selected_folder_entry_id.get(),
                     "selected_folder_name": self.selected_folder_name.get(),
+                    "selected_folder_store_id": self.selected_folder_store_id.get(),
                 }, fh, ensure_ascii=False, indent=2)
         except Exception:
             pass
@@ -1513,7 +1884,7 @@ def apply_dark_titlebar(window) -> None:
             ctypes.windll.dwmapi.DwmSetWindowAttribute(
                 hwnd, attribute, ctypes.byref(enabled), ctypes.sizeof(enabled)
             )
-        color = ctypes.c_int(0x00000000 | (0x13 << 16) | (0x0e << 8) | 0x0b)
+        color = ctypes.c_int(0x00000000 | (0x1d << 16) | (0x18 << 8) | 0x16)
         ctypes.windll.dwmapi.DwmSetWindowAttribute(hwnd, 34, ctypes.byref(color), ctypes.sizeof(color))
     except Exception:
         pass
