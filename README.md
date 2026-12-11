@@ -26,7 +26,7 @@ Outlook masaüstü uygulamasında **seçilen herhangi bir klasörde** (Gelen Kut
 ## 🖥️ Ekran Görüntüleri
 
 ![Arayüz](Screenshots.png)
-
+![Arayüz2](Screenshots2.png)
 
 ---
 
